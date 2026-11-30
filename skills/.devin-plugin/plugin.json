@@ -4,10 +4,12 @@
   "skills": [
     "agent-retro",
     "babysit-pr",
+    "create-verification-skill",
     "deslop",
     "hill-climb",
     "init-or-refactor-agents-md",
     "loose-ends",
+    "maintain-verification-skill",
     "no-comments",
     "open-pr",
     "prune-tests",
