@@ -914,8 +914,9 @@ def gh_json(endpoint, *fields):
     return [item for page in pages for item in (page.get("items", []) if isinstance(page, dict) else page)]
 
 
-def review_comments(since, until):
-    """Rows of (pr, time, author, where, excerpt) for other people's comments and review summaries on PRs the user took part in.
+def review_comments(since, until, repos):
+    """Rows of (pr, time, author, where, excerpt) for other people's comments and review summaries on PRs the user took part in
+    under a GitHub owner that a remote of `repos` points at.
 
     `where` is the file of an inline comment, `review` for a review summary, or `conversation`.
     Returns a skip reason instead when gh is missing or signed out.
@@ -932,11 +933,19 @@ def review_comments(since, until):
     # `updated` is the PR's latest update, so a PR updated after the window can still hold comments inside it:
     # search with only the lower bound, as a UTC date, and apply both bounds to each comment.
     window = f"updated:>={since.astimezone(dt.timezone.utc).date()}"
+    # Match owners, not repos: a session in a since-deleted worktree resolves to no repo, but its owner's other repos still do.
+    # Ceiling: an ssh host alias for github.com isn't matched; resolve it with `ssh -G` if one turns up.
+    owners = set()
+    for repo in repos:
+        remotes = subprocess.run(["git", "-C", repo, "remote", "-v"], capture_output=True, text=True).stdout
+        owners.update(m.lower() for m in re.findall(r"github\.com(?::\d+)?[:/]([\w.-]+)/", remotes))
     prs = set()
     # `involves` covers author, assignee, mentions, and commenter, but not a review without comments.
     for role in ("involves", "reviewed-by"):
         for item in gh_json("search/issues", f"q=is:pr {role}:{me} {window}", "per_page=100"):
-            prs.add(item["pull_request"]["url"].split("/repos/", 1)[1])
+            pr = item["pull_request"]["url"].split("/repos/", 1)[1]
+            if pr.split("/", 1)[0].lower() in owners:
+                prs.add(pr)
 
     def fetch(pr):
         return pr, (
@@ -1124,11 +1133,13 @@ def run_report(args):
         if len(ids) >= 2:
             print(f"{len(ids)}\t{key}\t{', '.join(sorted(i[:8] for _, i in ids)[:5])}")
 
-    rows = review_comments(since, until)
+    repos = {r for r in (git_root(s.cwd) for s in sessions) if r}
+    repos.update(git_root(os.path.expanduser(r)) or os.path.realpath(os.path.expanduser(r)) for r in args.repo)
+    rows = review_comments(since, until, repos)
     if isinstance(rows, str):
         print(f"\n## PR comments skipped: {rows}")
     else:
-        print("\n## PR comments and reviews on PRs you took part in (repeats folded)\npr\ttime\tauthor\twhere\texcerpt")
+        print("\n## PR comments and reviews on PRs you took part in under these owners (repeats folded)\npr\ttime\tauthor\twhere\texcerpt")
         # Bots post the same status text on every PR; print it once with a count of the other PRs.
         groups = collections.defaultdict(list)
         for row in rows:
@@ -1145,8 +1156,6 @@ def run_report(args):
     for row in memories():
         print("\t".join(row))
 
-    repos = {r for r in (git_root(s.cwd) for s in sessions) if r}
-    repos.update(git_root(os.path.expanduser(r)) or os.path.realpath(os.path.expanduser(r)) for r in args.repo)
     trailers = remove_when(repos)
     print("\n## Remove-When trailers\nrepo\tcommit\tdate\tsubject\tcondition")
     for row in trailers:
