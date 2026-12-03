@@ -62,6 +62,13 @@ DENIED = re.compile(r"doesn'?t want to proceed|rejected by user|permission denie
 REVERT = re.compile(r"\bgit (revert\b|reset --hard)")
 # agent-retro, or a wrapper skill that runs it, such as team-retro.
 RETRO_SKILL = r"[\w:-]+-retro"
+RETRO_PROMPT = re.compile(
+    rf"(?:<command-name>/|<skill\b[^>]*\bname=[\"']|(?<![\w/.-])[/$]){RETRO_SKILL}(?![\w:-])|"
+    rf"\b(?:use|using|run|running)\s+(?:the\s+)?[`\"']?{RETRO_SKILL}(?![\w:-])",
+    re.I,
+)
+T3_FROM_THREAD = re.compile(r'\[T3 Code: the agent in T3 thread "([^"]+)" sent this message, not the user\.\]')
+T3_SELF_TOOLS = ("orchestrator_capabilities", "t3_thread_search")
 BROWSER = re.compile(r"preview_|browser|playwright|chrome|puppeteer", re.I)
 SKIP_USER = (
     "<task-notification", "Context handoff", "<command-", "<local-command", "Caveat:", "This session is being continued",
@@ -178,7 +185,7 @@ def load_claude(path):
                 btype = block.get("type")
                 if btype == "text":
                     text = block.get("text", "")
-                    if re.search(rf"<command-name>/{RETRO_SKILL}<", text):
+                    if not text.lstrip().startswith(SKIP_USER) and RETRO_PROMPT.search(text):
                         session.retro = True
                     session.add(ts, "user", text)
                 elif btype == "image":
@@ -300,7 +307,7 @@ def load_codex(path):
         elif rtype == "response_item" and ptype == "message" and payload.get("role") == "user":
             recognized += 1
             text = text_of(payload.get("content"))
-            if not text.lstrip().startswith(SKIP_USER) and re.search(rf"\${RETRO_SKILL}(?![\w:-])|\b(use|run)\b[^.\n]{{0,40}}\b{RETRO_SKILL}(?![\w:-])", text, re.I):
+            if not text.lstrip().startswith(SKIP_USER) and RETRO_PROMPT.search(text):
                 session.retro = True
             session.add(ts, "user", text)
         elif rtype == "response_item" and ptype == "message" and payload.get("role") == "assistant":
@@ -351,11 +358,6 @@ CURSOR_SKILL_BLOCK = re.compile(
     r"(?:The user invoked these skills\. Follow their instructions:\s*)?<skill\b[^>]*>.*?</skill>",
     re.S,
 )
-CURSOR_RETRO = re.compile(
-    rf"<skill\b[^>]*\bname=[\"']{RETRO_SKILL}[\"']|(?<![\w/.-])[/$]{RETRO_SKILL}(?![\w:-])|"
-    rf"\b(?:use|run)\s+(?:the\s+)?{RETRO_SKILL}(?![\w:-])",
-    re.I,
-)
 CURSOR_COMPACTION = ("<available_subagent_types", "<dynamic_tool_catalog", "<user_info")
 
 
@@ -387,7 +389,7 @@ def cursor_user_text(raw):
         r"<user_query>\s*(.*?)\s*</user_query>", raw, re.S
     )
     body = CURSOR_WRAPPER_TAGS.sub("", match.group(1) if match else raw)
-    retro = not body.lstrip().startswith(SKIP_USER) and bool(CURSOR_RETRO.search(body))
+    retro = not body.lstrip().startswith(SKIP_USER) and bool(RETRO_PROMPT.search(body))
     body = CURSOR_SKILL_BLOCK.sub("", body)
     body = re.sub(r"(?:^|\n)\[Image\](?=\n|$)", "", body).strip()
     return ts, body, has_image, retro
@@ -1082,6 +1084,55 @@ def routines():
     return rows
 
 
+def t3_self_thread_ids(text):
+    body = text
+    if ": " in text:
+        head, rest = text.split(": ", 1)
+        if not head.lstrip().startswith("{"):
+            if not any(head.endswith(name) for name in T3_SELF_TOOLS):
+                return ()
+            body = rest
+    body = body.strip()
+    if not body.startswith("{"):
+        return ()
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    return tuple(v for k in ("parentThreadId", "currentThreadId") for v in (data.get(k),) if isinstance(v, str) and v)
+
+
+def mark_t3_retro_children(sessions):
+    own_threads = {}
+    parents = {}
+    for s in sessions:
+        ids = set()
+        seen_first_user = False
+        for _, kind, text in s.events:
+            if kind in ("user", "brief") and not seen_first_user:
+                stripped = text.lstrip()
+                if stripped.startswith(SKIP_USER):
+                    continue
+                seen_first_user = True
+                m = T3_FROM_THREAD.match(stripped)
+                if m:
+                    parents[id(s)] = m.group(1)
+            elif kind == "result":
+                ids.update(t3_self_thread_ids(text))
+        own_threads[id(s)] = ids
+    retro_threads = {tid for s in sessions if s.retro for tid in own_threads[id(s)]}
+    changed = True
+    while changed:
+        changed = False
+        for s in sessions:
+            if not s.retro and parents.get(id(s)) in retro_threads:
+                s.retro = True
+                retro_threads.update(own_threads[id(s)])
+                changed = True
+
+
 def run_report(args):
     since = local_midnight(args.since)
     until = local_midnight(args.until, days=1) if args.until else None
@@ -1092,6 +1143,7 @@ def run_report(args):
     found, sessions = load_all(since)
     mark_briefs(sessions)
     sessions = fold(sessions, codex_index() if "codex" in found else {})
+    mark_t3_retro_children(sessions)
     sessions = [s for s in sessions if not one_shot(s)]
     for s in sessions:
         s.events = [e for e in s.events if inside(e[0])]
