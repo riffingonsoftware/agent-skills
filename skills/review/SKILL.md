@@ -16,14 +16,14 @@ Don't comment on, approve, or request changes on a PR; draft any comment for the
 Read and run everything in a snapshot of the target's head, never in the user's checkout. In the checkout, run only `git rev-parse` and this skill's `scripts/snapshot.py`; even `git status` and `git diff` can rewrite its index.
 
 1. Find the checkout. For a PR, it's `~/projects/<repo>`; if that path doesn't exist, clone the repository there with `gh repo clone <owner>/<repo> ~/projects/<repo>`. Resolve any other ref, such as a branch's base, with `git rev-parse` in the checkout, because the snapshot's `origin/<branch>` is the checkout's local branch.
-2. From this skill's directory, run `uv run --no-project scripts/snapshot.py create <checkout>` with `--pr <url>` for a PR, `--rev <rev>` for a commit or branch, or neither for uncommitted changes. Work in the `repo:` path it prints.
+2. From this skill's directory, run `uv run --no-project --no-cache scripts/snapshot.py create <checkout>` with `--pr <url>` for a PR, `--rev <rev>` for a commit or branch, or neither for uncommitted changes. Work in the `repo:` path it prints.
    - For a PR, read the change as `git diff <base>...<head>` with the printed SHAs, because the checkout's branches can be weeks old. Pass the PR URL to every `gh pr` command, because `gh` can't find the repository from the snapshot.
    - For a merge commit, read the change with `git show --first-parent`.
 3. Run the repository's focused checks and rerun any checks you were told passed. Before you drop a suspected defect, including one you found only by reading code, try to prove it with a small throwaway command in the snapshot. If proving it needs something the snapshot lacks, such as credentials or a cluster, list it as unverified instead of dropping it. Install dependencies only with the repository's locked install command, such as `npm ci`. `create` prints an `untrusted:` path for mise config when the snapshot's mise config differs from the checkout's working tree or the checkout doesn't trust it, and mise skips that config. To use it, read its config files, and only if no line runs code or exports a secret, prefix commands with `MISE_TRUSTED_CONFIG_PATHS=<file>:<file>` naming those files. A folder there would also trust every config below it. If a check needs ignored config such as `.env`, list it as unverified instead of copying the config.
 4. Rerun each finding's command. Keep a finding when its output still shows wrong behavior. Drop the rest. Merge findings that share a root cause.
 5. Record the head SHA. Before reporting, rerun `create` and compare the new snapshot with the one you reviewed: the head SHA and, for uncommitted changes, every file `git ls-files -co --exclude-standard` lists in either. If anything changed, review the new snapshot.
 
-Delete every snapshot with `uv run --no-project scripts/snapshot.py remove <path>` before you return, including when you stop early.
+Delete every snapshot with `uv run --no-project --no-cache scripts/snapshot.py remove <path>` before you return, including when you stop early.
 
 ## Report
 
