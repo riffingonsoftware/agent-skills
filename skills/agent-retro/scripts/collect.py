@@ -4,6 +4,7 @@
 Usage:
   collect.py --since YYYY-MM-DD [--until YYYY-MM-DD] [--repo PATH]...
   collect.py --context SESSION_ID_PREFIX REGEX [--around N]
+  collect.py --grep REGEX [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--around N] [--include-retro]
 
 Reads the session logs of each supported harness that exists on this machine
 and skips the rest. Prints tab-separated sections: harnesses, sessions,
@@ -108,6 +109,20 @@ def parse_ts(value):
 def clip(text, n=200):
     text = re.sub(r"[\s\x00-\x1f\x7f]+", " ", text or "").strip()
     return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def clip_match(text, pattern, n=600):
+    flat = re.sub(r"[\s\x00-\x1f\x7f]+", " ", text or "").strip()
+    if len(flat) <= n:
+        return flat
+    match = pattern.search(flat)
+    if not match or match.end() <= n - 1:
+        return flat[: n - 1] + "…"
+    start = max(0, match.start() - n // 3)
+    end = min(len(flat), start + n - 2)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(flat) else ""
+    return prefix + flat[start:end] + suffix
 
 
 def read_jsonl(path):
@@ -598,8 +613,11 @@ def load_cursor(path):
 def find_files(root, pattern, since):
     if not os.path.isdir(root):
         return []
+    paths = glob.glob(os.path.join(root, pattern), recursive=True)
+    if since is None:
+        return paths
     cutoff = since.timestamp()
-    return [p for p in glob.glob(os.path.join(root, pattern), recursive=True) if os.path.getmtime(p) >= cutoff]
+    return [p for p in paths if os.path.getmtime(p) >= cutoff]
 
 
 LOADERS = {"claude-code": load_claude, "codex": load_codex, "cursor": load_cursor}
@@ -1133,12 +1151,11 @@ def mark_t3_retro_children(sessions):
                 changed = True
 
 
-def run_report(args):
-    since = local_midnight(args.since)
-    until = local_midnight(args.until, days=1) if args.until else None
-
+def collect_sessions(since, until):
     def inside(ts):
-        return ts is not None and ts >= since and (until is None or ts < until)
+        if since is None and until is None:
+            return True
+        return ts is not None and (since is None or ts >= since) and (until is None or ts < until)
 
     found, sessions = load_all(since)
     mark_briefs(sessions)
@@ -1149,9 +1166,17 @@ def run_report(args):
         s.events = [e for e in s.events if inside(e[0])]
         s.commands = [c for c in s.commands if inside(c[0])]
         s.tokens = [t for t in s.tokens if inside(t[0])]
-        s.start = min((e[0] for e in s.events), default=None)
+        s.start = min((e[0] for e in s.events if e[0]), default=None)
     sessions = [s for s in sessions if s.events]
-    sessions.sort(key=lambda s: s.start or since)
+    fallback = since or dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+    sessions.sort(key=lambda s: s.start or fallback)
+    return found, sessions
+
+
+def run_report(args):
+    since = local_midnight(args.since)
+    until = local_midnight(args.until, days=1) if args.until else None
+    found, sessions = collect_sessions(since, until)
 
     counts = collections.Counter(s.harness for s in sessions)
     print("# harnesses read: " + (", ".join(f"{h} ({counts[h]} sessions)" for h in found) or "none"))
@@ -1219,8 +1244,30 @@ def run_report(args):
         print(f"{tag}\t{sum(sessions_by_id.values())}\t{', '.join(sorted(sessions_by_id))}")
 
 
+def print_context(events, hits, around, pattern):
+    hit_set = set(hits)
+    shown = set()
+    for i in hits:
+        emitted = False
+        for j in range(max(0, i - around), min(len(events), i + around + 1)):
+            if j in shown:
+                continue
+            shown.add(j)
+            emitted = True
+            ts, kind, text = events[j]
+            excerpt = clip_match(text, pattern, 600) if j in hit_set else clip(text, 600)
+            print(f"{'>' if j in hit_set else ' '} {local(ts)}\t{kind}\t{excerpt}")
+        if emitted:
+            print("--")
+
+
 def run_context(args):
-    prefix, pattern = args.context[0], re.compile(args.context[1], re.I)
+    try:
+        pattern = re.compile(args.context[1], re.I)
+    except re.error as exc:
+        sys.exit(f"invalid regex: {exc}")
+    prefix = args.context[0]
+    around = max(0, 3 if args.around is None else args.around)
     index = codex_index() if os.path.isdir(CODEX) else {}
     groups = collections.defaultdict(set)
     if os.path.isdir(CLAUDE):
@@ -1252,15 +1299,34 @@ def run_context(args):
             events.extend(session.events)
         events.sort(key=lambda e: e[0] or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
         hits = [i for i, e in enumerate(events) if pattern.search(e[2])]
-        shown = set()
-        for i in hits:
-            for j in range(max(0, i - args.around), min(len(events), i + args.around + 1)):
-                if j in shown:
-                    continue
-                shown.add(j)
-                ts, kind, text = events[j]
-                print(f"{'>' if j == i else ' '} {local(ts)}\t{kind}\t{clip(text, 600)}")
-            print("--")
+        print_context(events, hits, around, pattern)
+
+
+def run_grep(args):
+    try:
+        pattern = re.compile(args.grep, re.I)
+    except re.error as exc:
+        sys.exit(f"invalid regex: {exc}")
+    since = local_midnight(args.since) if args.since else None
+    until = local_midnight(args.until, days=1) if args.until else None
+    around = max(0, 0 if args.around is None else args.around)
+    _, sessions = collect_sessions(since, until)
+    if around == 0:
+        print("harness\tsession\ttime\tkind\texcerpt")
+    for s in sessions:
+        if s.retro and not args.include_retro:
+            continue
+        events = sorted(s.events, key=lambda e: e[0] or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
+        hits = [i for i, e in enumerate(events) if pattern.search(e[2])]
+        if not hits:
+            continue
+        if around == 0:
+            for i in hits:
+                ts, kind, text = events[i]
+                print(f"{s.harness}\t{s.id[:8]}\t{local(ts)}\t{kind}\t{clip_match(text, pattern, 600)}")
+        else:
+            print(f"== {s.harness} {s.id[:8]} ==")
+            print_context(events, hits, around, pattern)
 
 
 def main():
@@ -1269,14 +1335,20 @@ def main():
     parser.add_argument("--until", help="last local date to include, YYYY-MM-DD")
     parser.add_argument("--repo", action="append", default=[], help="extra repo to list Remove-When trailers from")
     parser.add_argument("--context", nargs=2, metavar=("SESSION", "REGEX"), help="print events around REGEX in a session")
-    parser.add_argument("--around", type=int, default=3, help="events to show around each --context match")
+    parser.add_argument("--grep", metavar="REGEX", help="print events matching REGEX across sessions")
+    parser.add_argument("--around", type=int, default=None, help="events to show around each match (default: 3 for --context, 0 for --grep)")
+    parser.add_argument("--include-retro", action="store_true", help="include retro sessions in --grep results")
     args = parser.parse_args()
+    if args.context and args.grep:
+        parser.error("pass only one of --context or --grep")
     if args.context:
         run_context(args)
+    elif args.grep:
+        run_grep(args)
     elif args.since:
         run_report(args)
     else:
-        parser.error("pass --since or --context")
+        parser.error("pass --since, --context, or --grep")
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
     sys.exit(2 if errors else 0)
