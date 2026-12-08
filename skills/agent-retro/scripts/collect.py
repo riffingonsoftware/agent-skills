@@ -65,7 +65,9 @@ REVERT = re.compile(r"\bgit (revert\b|reset --hard)")
 RETRO_SKILL = r"[\w:-]+-retro"
 RETRO_PROMPT = re.compile(
     rf"(?:<command-name>/|<skill\b[^>]*\bname=[\"']|(?<![\w/.-])[/$]){RETRO_SKILL}(?![\w:-])|"
-    rf"\b(?:use|using|run|running)\s+(?:the\s+)?[`\"']?{RETRO_SKILL}(?![\w:-])",
+    rf"\b(?:use|using|run|running)\s+(?:the\s+)?[`\"']?{RETRO_SKILL}(?![\w:-])|"
+    rf"\b(?:read\s+and\s+follow|follow\s+the\s+instructions\s+(?:at|in)|use|using|run|running)"
+    rf"[\s:`\"']+(?:[\w.~:/\\-]+[/\\])?{RETRO_SKILL}[/\\]SKILL\.md\b",
     re.I,
 )
 T3_FROM_THREAD = re.compile(r'\[T3 Code: the agent in T3 thread "([^"]+)" sent this message, not the user\.\]')
