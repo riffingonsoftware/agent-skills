@@ -924,9 +924,24 @@ def hook_denials(tags):
     return counts
 
 
+GH_TRANSIENT = re.compile(
+    r"operation timed out|i/o timeout|TLS handshake timeout|connection reset by peer|"
+    r"unexpected EOF|temporary failure in name resolution|no such host|HTTP 50[0234]\b",
+    re.I,
+)
+
+
 def gh_json(endpoint, *fields):
     args = ["gh", "api", "-X", "GET", "--paginate", "--slurp", endpoint] + [f for field in fields for f in ("-f", field)]
-    result = subprocess.run(args, capture_output=True, text=True)
+    result = None
+    for attempt in range(3):
+        result = subprocess.run(args, capture_output=True, text=True)
+        if result.returncode == 0:
+            break
+        if attempt < 2 and GH_TRANSIENT.search(result.stderr):
+            time.sleep(2 * (attempt + 1))
+            continue
+        break
     if result.returncode:
         errors.append(f"gh api {endpoint}: {clip(result.stderr)}")
         return []
